@@ -461,6 +461,19 @@ async def _collection_embed_model() -> str | None:
 
 @app.on_event("startup")
 async def _startup() -> None:
+    # Load the embedding model before uvicorn accepts requests, so the pod turns ready
+    # warm. Lazily, the first search on a new pod paid the ~2 s load and the bot's 2 s
+    # memory timeout dropped it. Never fatal, like the Qdrant check below.
+    began = time.monotonic()
+    try:
+        await asyncio.to_thread(embedding.embed, ["warm up"], "query")
+        log.info("embedding model loaded", extra={
+            "event": "embed_warm", "outcome": "success", "duration_ms": int((time.monotonic() - began) * 1000)})
+    except Exception as exc:  # noqa: BLE001
+        log.warning("embedding model warm-up failed; the first search will load it", extra={
+            "event": "embed_warm_failed", "outcome": "error",
+            "duration_ms": int((time.monotonic() - began) * 1000), **jsonlog.error_fields(exc)})
+
     # Never fatal: if Qdrant is briefly unreachable the service should come up and
     # fail individual requests, not refuse to start.
     try:
