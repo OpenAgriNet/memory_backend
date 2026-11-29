@@ -7,7 +7,12 @@ WORKDIR /app
 # buffer until some unrelated request happens to flush them.
 ENV PYTHONUNBUFFERED=1
 
-RUN pip install --no-cache-dir fastapi==0.115.0 "uvicorn[standard]==0.30.6" httpx==0.27.2 pydantic==2.9.2 python-dotenv==1.0.1 fastembed==0.8.0 onnxruntime==1.23.2
+# pip over TLS through our cloud egress: with OpenSSL 3.5 (current python:*-slim) the default
+# post-quantum key share makes the ClientHello larger, and ~30% of handshakes to PyPI's CDN hang
+# (pip read timeouts). Classic groups avoid it. Revert: drop the OPENSSL_CONF lines.
+RUN printf 'openssl_conf=i\n[i]\nssl_conf=s\n[s]\nsystem_default=d\n[d]\nGroups=X25519:P-256:P-384\n' > /tmp/openssl-classic.cnf \
+ && OPENSSL_CONF=/tmp/openssl-classic.cnf pip install --no-cache-dir fastapi==0.115.0 "uvicorn[standard]==0.30.6" httpx==0.27.2 pydantic==2.9.2 python-dotenv==1.0.1 fastembed==0.8.0 onnxruntime==1.23.2 \
+ && rm /tmp/openssl-classic.cnf
 
 # Bake the embedding model (~2.2 GB) into the image so startup needs no network.
 ENV FASTEMBED_CACHE_PATH=/models
