@@ -25,11 +25,21 @@ and each write — recreating the duplication this is meant to fix.
 """
 from concurrent.futures import ThreadPoolExecutor
 import json
+import logging
 import sys
 
 import llm
+import jsonlog  # noqa: E402 - service/ is on the path once llm is imported
 import prompts
 import tools
+
+log = logging.getLogger("amul-memory-worker")
+
+
+def step_failed(step, msg, exc):
+    """A failed pass the dreamer works around: a warning with the error class, never its text."""
+    log.warning(msg, extra={"event": "dreamer_step_failed", "step": step, "outcome": "error",
+                            **jsonlog.error_fields(exc)})
 
 MAX_STEPS = int(__import__("os").environ.get("DREAMER_AGENT_STEPS", "8"))
 
@@ -126,7 +136,7 @@ TURNS:
         try:
             msg = llm.chat(messages, tools=tools.SCHEMAS, max_tokens=1500)
         except Exception as exc:  # noqa: BLE001
-            print(f"  ! agent step failed ({exc}); stopping this chunk", file=sys.stderr)
+            step_failed("agent_step", "agent step failed; stopping this chunk", exc)
             break
 
         raw_calls = getattr(msg, "tool_calls", None) or []

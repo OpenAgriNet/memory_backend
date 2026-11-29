@@ -292,5 +292,30 @@ class TestPublicBoundaries(unittest.IsolatedAsyncioTestCase):
         q.assert_not_called()
 
 
+class TestFailureLog(unittest.IsolatedAsyncioTestCase):
+    async def test_unhandled_error_is_one_json_line_without_path_or_text(self):
+        import httpx, io, json, logging, jsonlog
+        out = io.StringIO()
+        handler = logging.StreamHandler(out)
+        handler.setFormatter(jsonlog.JsonFormatter("amul-memory-api"))
+        logging.getLogger().addHandler(handler)
+        try:
+            with patch.object(api, "_qdrant", side_effect=RuntimeError("cow Gauri, farmer 9876543210")):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=api.app), base_url="http://test",
+                                             headers={"Authorization": "Bearer offline-test-token",
+                                                      "X-Request-ID": "req-1", "X-Turn-ID": "turn-1"}) as client:
+                    response = await client.get("/internal/memory/9876543210/profile")
+        finally:
+            logging.getLogger().removeHandler(handler)
+        self.assertEqual(response.status_code, 500)
+        [line] = out.getvalue().splitlines()
+        logged = json.loads(line)
+        self.assertEqual((logged["event"], logged["level"], logged["error_type"], logged["request_id"],
+                          logged["turn_id"]), ("request_failed", "error", "RuntimeError", "req-1", "turn-1"))
+        self.assertEqual(logged["step"], "_get_profile")
+        self.assertNotIn("3210", line)
+        self.assertNotIn("Gauri", line)
+
+
 if __name__ == "__main__":
     unittest.main()

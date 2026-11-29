@@ -1,6 +1,8 @@
 """Which Langfuse turns the worker hands to the dreamer."""
 import contextlib
 import io
+import json
+import logging
 import os
 import sys
 import unittest
@@ -10,6 +12,7 @@ import env_fixture  # noqa: F401
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "dreamer"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "service"))
+import jsonlog  # noqa: E402
 import worker  # noqa: E402
 
 
@@ -89,38 +92,68 @@ class AllowlistTest(unittest.TestCase):
 
 
 class QuietLogTest(unittest.TestCase):
-    def run_cycle(self, log_content, dream):
+    """The log is JSON lines with counts and error classes only: no farmer id, no text."""
+
+    def run_cycle(self, dream, level=logging.WARNING, log_content=False):
         out = io.StringIO()
-        with mock.patch.object(worker, "LOG_CONTENT", log_content), \
-                mock.patch.object(worker, "ALLOWLIST", {"*"}), \
-                mock.patch.object(worker, "read_mark", return_value=None), \
-                mock.patch.object(worker, "write_mark"), \
-                mock.patch.object(worker.lf, "LangfuseRO") as ro, \
-                mock.patch.object(worker.dreamer, "dream", side_effect=dream), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            ro.return_value.traces.return_value = [row()]
-            worker.cycle()
+        handler = logging.StreamHandler(out)
+        handler.setFormatter(jsonlog.JsonFormatter("amul-memory-worker"))
+        root = logging.getLogger()
+        saved = root.handlers[:], root.level
+        root.handlers[:] = [handler]
+        root.setLevel(level)
+        try:
+            with mock.patch.object(worker, "LOG_CONTENT", log_content), \
+                    mock.patch.object(worker, "ALLOWLIST", {"*"}), \
+                    mock.patch.object(worker, "read_mark", return_value=None), \
+                    mock.patch.object(worker, "write_mark"), \
+                    mock.patch.object(worker.lf, "LangfuseRO") as ro, \
+                    mock.patch.object(worker.dreamer, "dream", side_effect=dream), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                ro.return_value.traces.return_value = [row()]
+                worker.cycle()
+        finally:
+            root.handlers[:] = saved[0]
+            root.setLevel(saved[1])
         return out.getvalue()
 
-    def test_quiet_log_keeps_counts_only(self):
-        def dream(queues, args):
-            print("headline: cow Gauri got Ceftriaxone")
-            print("note: farmer worried", file=sys.stderr)
-            return 1
-        log = self.run_cycle(False, dream)
-        self.assertNotIn("Gauri", log)
-        self.assertNotIn("worried", log)
-        self.assertIn("1 turns -> 1 written", log)
+    @staticmethod
+    def chatty(queues, args):
+        print("headline: cow Gauri got Ceftriaxone")
+        print("note: farmer worried", file=sys.stderr)
+        return 1
 
-    def test_quiet_log_hides_error_text(self):
-        def dream(queues, args):
-            raise ValueError("LLM said: cow Gauri got Ceftriaxone")
-        log = self.run_cycle(False, dream)
-        self.assertNotIn("Gauri", log)
-        self.assertIn("failed: ValueError", log)
+    def test_healthy_cycle_is_silent_at_warning(self):
+        self.assertEqual(self.run_cycle(self.chatty), "")
 
-    def test_content_log_when_enabled(self):
-        self.assertIn("Gauri", self.run_cycle(True, lambda q, a: print("cow Gauri") or 1))
+    def test_info_keeps_counts_only(self):
+        log = self.run_cycle(self.chatty, level=logging.DEBUG)
+        events = [json.loads(line) for line in log.splitlines()]
+        self.assertEqual([e["event"] for e in events], ["farmer_done", "cycle_done"])
+        self.assertEqual((events[1]["level"], events[1]["ok"], events[1]["written"]), ("info", 1, 1))
+        for word in ("Gauri", "worried", "3210"):
+            self.assertNotIn(word, log)
+
+    def test_failed_farmer_is_one_warning_without_text_or_id(self):
+        def dream(queues, args):
+            raise ValueError("LLM said: cow Gauri got Ceftriaxone, farmer 9876543210")
+        log = self.run_cycle(dream)
+        events = [json.loads(line) for line in log.splitlines()]
+        self.assertEqual([(e["event"], e["level"]) for e in events],
+                         [("farmer_failed", "warn"), ("cycle_done", "warn")])
+        self.assertEqual(events[0]["error_type"], "ValueError")
+        self.assertEqual(events[1]["failed"], 1)
+        for word in ("Gauri", "3210", "Traceback"):
+            self.assertNotIn(word, log)
+
+    def test_slow_cycle_warns(self):
+        with mock.patch.object(worker, "SLOW_CYCLE", -1):
+            log = self.run_cycle(self.chatty)
+        self.assertEqual([json.loads(line)["event"] for line in log.splitlines()], ["cycle_slow"])
+
+    def test_content_log_needs_debug(self):
+        self.assertIn("Gauri", self.run_cycle(self.chatty, level=logging.DEBUG, log_content=True))
+        self.assertNotIn("Gauri", self.run_cycle(self.chatty, log_content=True))
 
 
 if __name__ == "__main__":

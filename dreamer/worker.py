@@ -8,6 +8,10 @@ worker, one window at a time: no queue, no leases.
 A farmer whose run fails is logged and skipped; the mark still advances, so that
 window is not retried for them.
 
+Logs are JSON lines (service/jsonlog.py), never with a farmer id or any text. At the
+prod level (warning) a healthy cycle prints nothing; a cycle with failed farmers, a
+cycle slower than MEMORY_SLOW_CYCLE_SECONDS, a failed farmer and a failed cycle do.
+
   python worker.py            # loop every MEMORY_SCAN_INTERVAL_SECONDS
   python worker.py --once     # one cycle (cron, manual runs)
   python worker.py --once --dry-run   # decide, write nothing, leave the mark alone
@@ -16,8 +20,10 @@ import argparse
 import contextlib
 import datetime as dt
 import io
+import logging
 import os
 import re
+import sys
 import time
 import traceback
 import uuid
@@ -26,8 +32,11 @@ from types import SimpleNamespace
 import requests
 
 import dreamer
+import jsonlog
 import lf
 from runtime_config import qdrant_headers, required
+
+log = logging.getLogger("amul-memory-worker")
 
 QDRANT_URL = required("QDRANT_URL").rstrip("/")
 STATE_COLLECTION = os.getenv("MEMORY_WORKER_STATE_COLLECTION", "amul_memory_worker_state")
@@ -35,6 +44,7 @@ STATE_POINT = str(uuid.uuid5(uuid.NAMESPACE_URL, "amul-memory-worker:high-water-
 SETTLE = dt.timedelta(seconds=int(os.getenv("MEMORY_SETTLE_SECONDS", str(40 * 60))))
 INTERVAL = int(os.getenv("MEMORY_SCAN_INTERVAL_SECONDS", str(30 * 60)))
 FIRST_LOOKBACK = dt.timedelta(seconds=int(os.getenv("MEMORY_FIRST_LOOKBACK_SECONDS", str(24 * 3600))))
+SLOW_CYCLE = float(os.getenv("MEMORY_SLOW_CYCLE_SECONDS", "1500"))
 # Who gets memory written: comma-separated phones, or * for every eligible farmer.
 # Empty or unset is nobody.
 def _parse_allowlist(value):
@@ -46,8 +56,13 @@ ALLOWLIST = _parse_allowlist(os.getenv("MEMORY_FARMER_ALLOWLIST", ""))
 # The bot writes userId as the caller gave it, and Langfuse filters on the exact string.
 USER_ID_FORMS = ("{}", "+91{}", "91{}")
 # Off: the dreamer's own output (headlines, notes, LLM replies, error text) is discarded,
-# and the log keeps only counts. Prod runs with it off.
+# and the log keeps only counts. Prod runs with it off. On only counts with LOG_LEVEL=debug
+# (dev): content never rides on a warning or error line.
 LOG_CONTENT = os.getenv("MEMORY_LOG_CONTENT", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _ms(since):
+    return int((time.monotonic() - since) * 1000)
 
 
 def _qdrant(method, path, body=None):
@@ -120,11 +135,12 @@ def _discard():
 
 
 def cycle(dry_run=False):
+    began = time.monotonic()
     now = dt.datetime.now(dt.timezone.utc)
     start = read_mark() or now - FIRST_LOOKBACK
     stop = now - SETTLE
     if stop <= start:
-        print(f"nothing settled since {start.isoformat()}")
+        log.info("nothing settled since the mark", extra={"event": "cycle_skipped", "outcome": "success"})
         return
     rows = read_turns(start, stop)
     turns = {}
@@ -132,26 +148,38 @@ def cycle(dry_run=False):
         hit = eligible(row)
         if hit and ("*" in ALLOWLIST or hit[0] in ALLOWLIST):
             turns.setdefault(hit[0], {})[hit[1]["trace_id"]] = hit[1]
-    print(f"window {start.isoformat()} .. {stop.isoformat()}: {len(rows)} turn traces, "
-          f"{sum(len(t) for t in turns.values())} eligible from {len(turns)} farmer(s)")
     args = SimpleNamespace(dry_run=dry_run, pipeline=False, no_headline_pass=False,
                            no_consolidate=False, no_profile_pass=False)
-    failed = 0
+    content = LOG_CONTENT and log.isEnabledFor(logging.DEBUG)
+    failed = total_written = 0
     for farmer, by_id in turns.items():
         ordered = sorted(by_id.values(), key=lambda t: t["ts"] or "")
-        sink = contextlib.nullcontext() if LOG_CONTENT else _discard()
+        sink = contextlib.nullcontext() if content else _discard()
+        t0 = time.monotonic()
         try:
             with sink:
                 written = dreamer.dream({farmer: dreamer.chunk_turns(ordered)}, args)
-            if not LOG_CONTENT:
-                print(f"farmer ...{farmer[-4:]}: {len(ordered)} turns -> {written} written")
+            total_written += written
+            log.debug("farmer done", extra={"event": "farmer_done", "outcome": "success", "turns": len(ordered),
+                                            "written": written, "duration_ms": _ms(t0)})
         except Exception as exc:  # noqa: BLE001 - one farmer must not stop the others
             failed += 1
-            print(f"farmer ...{farmer[-4:]} failed: "
-                  + (traceback.format_exc() if LOG_CONTENT else type(exc).__name__))
+            if content:
+                traceback.print_exc(file=sys.stdout)
+            log.warning("farmer skipped: dreamer run failed", extra={
+                "event": "farmer_failed", "outcome": "error", "turns": len(ordered), "duration_ms": _ms(t0),
+                **jsonlog.error_fields(exc)})
     if not dry_run:
         write_mark(stop)
-    print(f"cycle done: {len(turns) - failed} ok, {failed} failed")
+    duration_ms = _ms(began)
+    counts = {"traces": len(rows), "eligible": sum(len(t) for t in turns.values()), "farmers": len(turns),
+              "ok": len(turns) - failed, "failed": failed, "written": total_written, "duration_ms": duration_ms}
+    log.log(logging.WARNING if failed else logging.INFO,
+            "cycle done with failed farmers" if failed else "cycle done",
+            extra={"event": "cycle_done", "outcome": "partial" if failed else "success", **counts})
+    if duration_ms > SLOW_CYCLE * 1000:
+        log.warning("cycle slower than MEMORY_SLOW_CYCLE_SECONDS", extra={
+            "event": "cycle_slow", "outcome": "success", **counts})
 
 
 def main():
@@ -159,11 +187,15 @@ def main():
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+    jsonlog.setup("amul-memory-worker")
     while True:
+        began = time.monotonic()
         try:
             cycle(dry_run=args.dry_run)
-        except Exception:  # noqa: BLE001 - Langfuse/Qdrant blips: retry next cycle, mark unchanged
-            print(f"cycle failed, mark unchanged:\n{traceback.format_exc()}")
+        except Exception as exc:  # noqa: BLE001 - Langfuse/Qdrant blips: retry next cycle, mark unchanged
+            log.error("cycle failed, mark unchanged", extra={
+                "event": "cycle_failed", "outcome": "error", "duration_ms": _ms(began),
+                **jsonlog.error_fields(exc)})
         if args.once:
             return
         time.sleep(INTERVAL)

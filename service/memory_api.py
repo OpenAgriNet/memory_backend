@@ -40,7 +40,9 @@ import os
 import asyncio
 import hmac
 import json
+import logging
 import math
+import time
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -51,9 +53,15 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 import embedding
+import jsonlog
 import profile_schema
 import episode
 from runtime_config import required, qdrant_headers
+
+# Paths carry the farmer id (a phone), so access lines stay off (UVICORN_ACCESS_LOG=false)
+# and a failure is logged by route name, never by path.
+jsonlog.setup("amul-memory-api")
+log = logging.getLogger("amul-memory-api")
 
 QDRANT_URL = required("QDRANT_URL").rstrip("/")
 COLLECTION = os.getenv("QDRANT_COLLECTION", "amul_memory")
@@ -113,6 +121,23 @@ async def _require_token(request: Request, call_next):
             request.headers.get("authorization", "").encode(), _AUTH.encode()):
         return JSONResponse({"detail": "unauthorized"}, status_code=401)
     return await call_next(request)
+
+
+@app.middleware("http")
+async def _log_failures(request: Request, call_next):
+    """An unhandled error becomes one JSON error line (route name, error class, no path or text)."""
+    jsonlog.ids.set({k: v for k, v in (("request_id", request.headers.get("x-request-id")),
+                                         ("turn_id", request.headers.get("x-turn-id"))) if v})
+    began = time.monotonic()
+    try:
+        return await call_next(request)
+    except Exception as exc:  # noqa: BLE001 - logged here so uvicorn prints no multi-line traceback
+        endpoint = request.scope.get("endpoint")
+        log.error("request failed", extra={
+            "event": "request_failed", "step": getattr(endpoint, "__name__", None), "method": request.method,
+            "outcome": "error", "duration_ms": int((time.monotonic() - began) * 1000),
+            **jsonlog.error_fields(exc)})
+        return JSONResponse({"detail": "internal error"}, status_code=500)
 
 
 # ---------- models ----------
@@ -441,7 +466,8 @@ async def _startup() -> None:
     try:
         await _ensure_collection()
     except Exception as exc:  # noqa: BLE001
-        print(f"warning: could not verify collection {COLLECTION}: {exc}")
+        log.warning("could not verify collection", extra={
+            "event": "collection_check_failed", "outcome": "error", **jsonlog.error_fields(exc)})
         return
 
     # The migration trap, stated loudly at the one moment someone can act on it.
@@ -451,14 +477,14 @@ async def _startup() -> None:
     # collection, never to hope it lines up.
     existing = await _collection_embed_model()
     if existing and not existing.startswith("unstamped") and existing != EMBED_MODEL_ID:
-        print(
-            f"WARNING: collection {COLLECTION} was written by embedding model "
-            f"{existing!r} but this service is configured for {EMBED_MODEL_ID!r}. "
-            "Stored vectors and new queries are not comparable — search results "
-            "will be meaningless until the collection is re-embedded."
-        )
+        log.warning(
+            "collection and service embedding models differ: search results are meaningless "
+            "until the collection is re-embedded",
+            extra={"event": "embed_model_mismatch", "collection": COLLECTION,
+                   "collection_model": existing, "service_model": EMBED_MODEL_ID})
     else:
-        print(f"embeddings: {EMBED_MODEL_ID} ({EMBED_DIM}-dim) via {embedding.MODEL}")
+        log.info(f"embeddings: {EMBED_MODEL_ID} ({EMBED_DIM}-dim) via {embedding.MODEL}",
+                 extra={"event": "startup"})
 
 
 def _settings_point_id(farmer_id: str) -> str:

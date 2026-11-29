@@ -14,7 +14,7 @@ ENV FASTEMBED_CACHE_PATH=/models
 RUN python -c "from fastembed import TextEmbedding; TextEmbedding('intfloat/multilingual-e5-large')"
 
 COPY memory_api.py /app/memory_api.py
-COPY embedding.py profile_schema.py profile_fields.json episode.py runtime_config.py /app/
+COPY embedding.py jsonlog.py profile_schema.py profile_fields.json episode.py runtime_config.py /app/
 
 EXPOSE 8100
 
