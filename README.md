@@ -46,10 +46,17 @@ and model endpoints. `.env` is ignored by git; process environment takes precede
   `MEMORY_FARMER_ALLOWLIST`: worker cadence, settle delay, first-run window, and who gets
   memory written (comma-separated phones, read from Langfuse one farmer at a time, or `*`
   for every eligible farmer; empty = nobody).
+- `LOG_LEVEL` (default `warning`), `ENVIRONMENT` (`production` / `dev`): both services log
+  JSON lines on stdout (`service/jsonlog.py`) with counts, durations and error classes,
+  never a farmer id or any text. At `warning` a healthy worker cycle prints nothing; a
+  failed farmer, a cycle with failures, a cycle slower than `MEMORY_SLOW_CYCLE_SECONDS`
+  (default 1500), a failed dreamer pass, a failed cycle and an API request that errors
+  each print one line. `info` adds one line per cycle, `debug` one per farmer.
 - `MEMORY_LOG_CONTENT` (default off): when off, the worker log keeps only counts; the
-  dreamer's headlines, notes, model replies and error text are dropped. Turn it on only
-  where reading farmer summaries in the log is acceptable (dev). The API's access log
-  carries the farmer's phone in each path; set `UVICORN_ACCESS_LOG=false` to drop it.
+  dreamer's headlines, notes, model replies and error text are dropped. It takes effect
+  only with `LOG_LEVEL=debug`, and only where reading farmer summaries in the log is
+  acceptable (dev). The API's access log carries the farmer's phone in each path; set
+  `UVICORN_ACCESS_LOG=false` to drop it.
 - `BACKTEST_API_URL`, `BACKTEST_COLLECTION`: isolated evaluation service and collection.
 
 Qdrant REST over HTTPS is sufficient; this implementation does not need gRPC.

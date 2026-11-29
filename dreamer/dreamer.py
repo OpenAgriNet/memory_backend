@@ -62,6 +62,7 @@ import prompts
 import tools
 import writer
 from runtime_config import required
+from agent import step_failed
 
 MEMORY_API = required("MEMORY_API_URL").rstrip("/")
 MATCH_CANDIDATES = int(os.environ.get("DREAMER_MATCH_CANDIDATES", "5"))
@@ -134,7 +135,7 @@ def _known_keys():
         r.raise_for_status()
         return [{"key": k["key"], "description": k.get("description")} for k in r.json()["keys"]]
     except Exception as exc:  # noqa: BLE001 - first run has no keys yet
-        print(f"  ! could not read key vocabulary ({exc}); proceeding without it", file=sys.stderr)
+        step_failed("key_vocabulary", "could not read key vocabulary; proceeding without it", exc)
         return []
 
 
@@ -177,7 +178,7 @@ def _candidates(farmer_id, entry):
                         seen.add(hit["id"])
                         out.append(hit)
             except Exception as exc:  # noqa: BLE001
-                print(f"  ! candidate lookup failed ({exc})", file=sys.stderr)
+                step_failed("candidate_lookup", "candidate lookup failed", exc)
     return out
 
 
@@ -194,7 +195,7 @@ def _rerank(entry, candidates):
         )
         order = [i for i in (out.get("ranked") or []) if 1 <= i <= len(candidates)]
     except Exception as exc:  # noqa: BLE001
-        print(f"  ! rerank failed ({exc}); using search order", file=sys.stderr)
+        step_failed("rerank", "rerank failed; using search order", exc)
         return candidates[:MATCH_CANDIDATES]
     # An empty ranking is a real answer: nothing here is the same situation.
     return [candidates[i - 1] for i in order][:MATCH_CANDIDATES]
@@ -271,7 +272,7 @@ def _write_headline(entry, first_ts=None, last_ts=None, times_raised=None):
         if 15 < len(new) < 400:
             return new
     except Exception as exc:  # noqa: BLE001
-        print(f"  ! headline pass failed ({exc}); keeping extracted headline", file=sys.stderr)
+        step_failed("headline_pass", "headline pass failed; keeping extracted headline", exc)
     return entry["headline"]
 
 
@@ -345,7 +346,7 @@ def process_chunk(farmer_id, turns, known_keys, dry_run=False, headline_pass=Tru
             api.post(f"{MEMORY_API}/keys/doc", json={
                 "key": nk["key"], "description": nk["description"]}, timeout=30).raise_for_status()
         except Exception as exc:  # noqa: BLE001
-            print(f"  ! could not document key {nk.get('key')!r}: {exc}", file=sys.stderr)
+            step_failed("key_doc", "could not document a new key", exc)
 
     for entry in entries:
         pctx = tools.Ctx(MEMORY_API, farmer_id, turns=payload_turns,
@@ -471,7 +472,7 @@ def consolidate(farmer_id, dry_run=False, min_confidence="medium", known_keys=()
     try:
         entries = _current_entries(farmer_id)
     except Exception as exc:  # noqa: BLE001
-        print(f"  ! could not read entries for consolidation ({exc})", file=sys.stderr)
+        step_failed("consolidation_read", "could not read entries for consolidation", exc)
         return []
     if len(entries) < 2:
         return []
@@ -493,7 +494,7 @@ def consolidate(farmer_id, dry_run=False, min_confidence="medium", known_keys=()
                 max_tokens=1500,
             )
         except Exception as exc:  # noqa: BLE001
-            print(f"  ! clustering failed ({exc}); leaving entries as they are", file=sys.stderr)
+            step_failed("clustering", "clustering failed; leaving entries as they are", exc)
             continue
         allowed = {"high", "medium"} if min_confidence == "medium" else {"high"}
         for g in out.get("groups") or []:
@@ -526,7 +527,7 @@ def consolidate(farmer_id, dry_run=False, min_confidence="medium", known_keys=()
                 max_tokens=1800,
             )
         except Exception as exc:  # noqa: BLE001
-            print(f"  ! merge synthesis failed ({exc}); fragments left alone", file=sys.stderr)
+            step_failed("merge_synthesis", "merge synthesis failed; fragments left alone", exc)
             continue
 
         meta = {}
@@ -618,8 +619,7 @@ def update_profile(farmer_id, dry_run=False, recent_asks=()):
         headlines = sorted(_current_entries(farmer_id),
                            key=lambda e: e.get("source_ts") or "", reverse=True)[:PROFILE_CONTEXT]
     except Exception as exc:  # noqa: BLE001
-        print(f"  ! could not read state for the standing record ({exc}); skipping",
-              file=sys.stderr)
+        step_failed("profile_read", "could not read state for the standing record; skipping", exc)
         return None
 
     # A farmer with no situation memories at all can still have a name and a way
@@ -636,7 +636,7 @@ def update_profile(farmer_id, dry_run=False, recent_asks=()):
             max_tokens=600,
         )
     except Exception as exc:  # noqa: BLE001
-        print(f"  ! standing record pass failed ({exc}); leaving it as it was", file=sys.stderr)
+        step_failed("profile_pass", "standing record pass failed; leaving it as it was", exc)
         return None
 
     fields = {
